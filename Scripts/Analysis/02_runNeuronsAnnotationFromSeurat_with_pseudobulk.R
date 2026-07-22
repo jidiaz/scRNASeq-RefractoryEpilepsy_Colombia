@@ -1,0 +1,850 @@
+#!/usr/bin/env Rscript
+
+library(Seurat)
+library(Matrix)
+library(dplyr)
+
+# ==============================================================================
+# Set the working directory
+# ==============================================================================
+
+setwd("~/RE-Project/")
+
+# ==============================================================================
+# Helper functions
+# ==============================================================================
+
+# Standardize cell barcodes
+normalize_cell_ids <- function(x) {
+  x <- trimws(as.character(x))
+  x <- sub("^one_", "", x)
+  x
+}
+
+# Retrieve the raw count matrix from a Seurat object
+get_counts <- function(seurat_object) {
+
+  # Seurat v5
+  if ("layers" %in% slotNames(seurat_object[["RNA"]])) {
+    return(
+      GetAssayData(
+        object = seurat_object,
+        assay = "RNA",
+        layer = "counts"
+      )
+    )
+  }
+
+  # Seurat v4 compatibility
+  GetAssayData(
+    object = seurat_object,
+    assay = "RNA",
+    slot = "counts"
+  )
+}
+
+# Read a 10X matrix and create a Seurat object
+read_10x_seurat <- function(path, project_name) {
+
+  counts <- Read10X(path)
+
+  # Retain only the gene-expression matrix when multiple feature types exist
+  if (is.list(counts)) {
+    if ("Gene Expression" %in% names(counts)) {
+      counts <- counts[["Gene Expression"]]
+    } else {
+      stop(
+        "Read10X returned multiple matrices, but no 'Gene Expression' ",
+        "matrix was found for project: ",
+        project_name
+      )
+    }
+  }
+
+  CreateSeuratObject(
+    counts = counts,
+    project = project_name,
+    min.cells = 0,
+    min.features = 0
+  )
+}
+
+# Filter a count matrix using the cells listed in the annotation file
+filter_count_matrix <- function(
+    count_matrix,
+    matrix_name,
+    annotation_df
+) {
+
+  original_barcodes <- colnames(count_matrix)
+  normalized_barcodes <- normalize_cell_ids(original_barcodes)
+
+  if (anyDuplicated(normalized_barcodes)) {
+    duplicated_barcodes <- unique(
+      normalized_barcodes[duplicated(normalized_barcodes)]
+    )
+
+    stop(
+      "Duplicated normalized barcodes were detected in matrix ",
+      matrix_name,
+      ": ",
+      paste(head(duplicated_barcodes, 10), collapse = ", ")
+    )
+  }
+
+  barcode_lookup <- setNames(
+    original_barcodes,
+    normalized_barcodes
+  )
+
+  requested_cells <- annotation_df |>
+    filter(Matrix == matrix_name) |>
+    pull(cell) |>
+    unique()
+
+  if (length(requested_cells) == 0) {
+    warning(
+      "No cells were provided in the annotation file for matrix: ",
+      matrix_name
+    )
+
+    return(NULL)
+  }
+
+  valid_normalized_cells <- intersect(
+    requested_cells,
+    normalized_barcodes
+  )
+
+  missing_cells <- setdiff(
+    requested_cells,
+    normalized_barcodes
+  )
+
+  message(
+    matrix_name,
+    ": ",
+    length(valid_normalized_cells),
+    " of ",
+    length(requested_cells),
+    " requested cells were found."
+  )
+
+  if (length(missing_cells) > 0) {
+    message(
+      "  Cells not found: ",
+      length(missing_cells)
+    )
+  }
+
+  if (length(valid_normalized_cells) == 0) {
+    warning(
+      "No valid cells were found for matrix: ",
+      matrix_name
+    )
+
+    return(NULL)
+  }
+
+  valid_original_cells <- unname(
+    barcode_lookup[valid_normalized_cells]
+  )
+
+  filtered_counts <- count_matrix[
+    ,
+    valid_original_cells,
+    drop = FALSE
+  ]
+
+  new_cell_ids <- paste(
+    valid_normalized_cells,
+    matrix_name,
+    sep = "_"
+  )
+
+  colnames(filtered_counts) <- new_cell_ids
+
+  metadata <- data.frame(
+    cell_id = new_cell_ids,
+    barcode = valid_normalized_cells,
+    orig.ident = matrix_name,
+    stringsAsFactors = FALSE
+  )
+
+  rownames(metadata) <- metadata$cell_id
+
+  list(
+    counts = filtered_counts,
+    metadata = metadata
+  )
+}
+
+# ==============================================================================
+# Read neuronal cell annotations
+# ==============================================================================
+
+neurons_df <- read.csv(
+  "TLEPaper/TLE_RE_CrossNeuronsFullHPA.csv",
+  header = TRUE,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+required_columns <- c(
+  "cell",
+  "Matrix",
+  "Type"
+)
+
+missing_columns <- setdiff(
+  required_columns,
+  colnames(neurons_df)
+)
+
+if (length(missing_columns) > 0) {
+  stop(
+    "The following required columns are missing from the annotation file: ",
+    paste(missing_columns, collapse = ", ")
+  )
+}
+
+neurons_df$cell <- normalize_cell_ids(neurons_df$cell)
+neurons_df$Matrix <- trimws(as.character(neurons_df$Matrix))
+neurons_df$Type <- trimws(as.character(neurons_df$Type))
+
+# Remove incomplete annotation rows
+neurons_df <- neurons_df[
+  !is.na(neurons_df$cell) &
+    neurons_df$cell != "" &
+    !is.na(neurons_df$Matrix) &
+    neurons_df$Matrix != "",
+  ,
+  drop = FALSE
+]
+
+# ==============================================================================
+# Read processed RE datasets generated by step 00
+# ==============================================================================
+
+processed_re_file <- "Output/RE_preprocessing/Processed_objects/RE_processed_datasets.rds"
+
+if (!file.exists(processed_re_file)) {
+  stop(
+    "Processed RE objects were not found: ", processed_re_file,
+    "\\nRun 00_runBasicPreprocessingSeurat.R first."
+  )
+}
+
+re_seurat_objects <- readRDS(processed_re_file)
+
+re_matrix_names <- c(
+  "RE010_frontal",
+  "RE010_parietal",
+  "RE018",
+  "RE020",
+  "RE024",
+  "RE025"
+)
+
+missing_re_objects <- setdiff(
+  re_matrix_names,
+  names(re_seurat_objects)
+)
+
+if (length(missing_re_objects) > 0) {
+  stop(
+    "The processed RE RDS is missing: ",
+    paste(missing_re_objects, collapse = ", ")
+  )
+}
+
+re_seurat_objects <- re_seurat_objects[re_matrix_names]
+
+# ==============================================================================
+# Filter the processed RE datasets using the external neuronal annotations
+# ==============================================================================
+
+filtered_results <- list()
+
+for (matrix_name in re_matrix_names) {
+
+  count_matrix <- get_counts(
+    re_seurat_objects[[matrix_name]]
+  )
+
+  filtered_results[[matrix_name]] <- filter_count_matrix(
+    count_matrix = count_matrix,
+    matrix_name = matrix_name,
+    annotation_df = neurons_df
+  )
+}
+
+# Remove empty results
+filtered_results <- filtered_results[
+  !vapply(filtered_results, is.null, logical(1))
+]
+
+missing_re_matrices <- setdiff(
+  re_matrix_names,
+  names(filtered_results)
+)
+
+if (length(missing_re_matrices) > 0) {
+  stop(
+    "The following RE matrices contained no valid neuronal cells: ",
+    paste(missing_re_matrices, collapse = ", ")
+  )
+}
+
+# Free memory used by the complete RE Seurat objects
+rm(re_seurat_objects)
+gc()
+
+# ==============================================================================
+# Read the TLE count matrices
+# ==============================================================================
+
+TLE <- readRDS(
+  file = "TLEPaper/Input/count_matrices.rds"
+)
+
+tle_matrix_names <- c(
+  "Biopsy",
+  "c_p1",
+  "c_p3",
+  "c_p4",
+  "GTS217_2",
+  "GTS219",
+  "GTS233",
+  "CTR215",
+  "CTR240",
+  "ep_p1",
+  "ep_p2",
+  "ep_p3",
+  "HB26",
+  "HB52",
+  "HB53",
+  "HB56",
+  "HB65"
+)
+
+missing_tle_objects <- setdiff(
+  tle_matrix_names,
+  names(TLE)
+)
+
+if (length(missing_tle_objects) > 0) {
+  stop(
+    "The following matrices are missing from the TLE RDS object: ",
+    paste(missing_tle_objects, collapse = ", ")
+  )
+}
+
+# ==============================================================================
+# Filter the TLE datasets
+# ==============================================================================
+
+for (matrix_name in tle_matrix_names) {
+
+  count_matrix <- TLE[[matrix_name]]
+
+  if (is.null(rownames(count_matrix))) {
+    stop(
+      "The matrix does not contain gene names: ",
+      matrix_name
+    )
+  }
+
+  if (is.null(colnames(count_matrix))) {
+    stop(
+      "The matrix does not contain cell barcodes: ",
+      matrix_name
+    )
+  }
+
+  filtered_results[[matrix_name]] <- filter_count_matrix(
+    count_matrix = count_matrix,
+    matrix_name = matrix_name,
+    annotation_df = neurons_df
+  )
+}
+
+# Remove empty results
+filtered_results <- filtered_results[
+  !vapply(filtered_results, is.null, logical(1))
+]
+
+missing_tle_matrices <- setdiff(
+  tle_matrix_names,
+  names(filtered_results)
+)
+
+if (length(missing_tle_matrices) > 0) {
+  stop(
+    "The following TLE matrices contained no valid neuronal cells: ",
+    paste(missing_tle_matrices, collapse = ", ")
+  )
+}
+
+# Free memory used by the complete TLE object
+rm(TLE)
+gc()
+
+# ==============================================================================
+# Define the desired sample order
+# ==============================================================================
+
+matrix_order <- c(
+  "Biopsy",
+  "c_p1",
+  "c_p3",
+  "c_p4",
+  "GTS217_2",
+  "GTS219",
+  "GTS233",
+  "CTR215",
+  "CTR240",
+  "ep_p1",
+  "ep_p2",
+  "ep_p3",
+  "HB26",
+  "HB52",
+  "HB53",
+  "HB56",
+  "HB65",
+  "RE010_frontal",
+  "RE010_parietal",
+  "RE018",
+  "RE020",
+  "RE024",
+  "RE025"
+)
+
+filtered_results <- filtered_results[matrix_order]
+
+# ==============================================================================
+# Identify genes shared across all datasets
+# ==============================================================================
+
+gene_counts_per_matrix <- vapply(
+  filtered_results,
+  function(result) {
+    nrow(result$counts)
+  },
+  integer(1)
+)
+
+print(gene_counts_per_matrix)
+
+common_genes <- Reduce(
+  intersect,
+  lapply(
+    filtered_results,
+    function(result) {
+      rownames(result$counts)
+    }
+  )
+)
+
+message(
+  "Number of genes shared across all matrices: ",
+  length(common_genes)
+)
+
+if (length(common_genes) == 0) {
+  stop(
+    "No common genes were found across the neuronal datasets. ",
+    "Check whether the matrices use compatible gene identifiers and ",
+    "genome annotation versions."
+  )
+}
+
+# ==============================================================================
+# Match gene order and combine all count matrices
+# ==============================================================================
+
+filtered_count_matrices <- lapply(
+  filtered_results,
+  function(result) {
+    result$counts[
+      common_genes,
+      ,
+      drop = FALSE
+    ]
+  }
+)
+
+# Confirm that all matrices have exactly the same gene order
+gene_order_is_identical <- vapply(
+  filtered_count_matrices,
+  function(count_matrix) {
+    identical(
+      rownames(count_matrix),
+      common_genes
+    )
+  },
+  logical(1)
+)
+
+if (!all(gene_order_is_identical)) {
+  stop(
+    "Gene order could not be matched across all matrices."
+  )
+}
+
+neurons_combined <- do.call(
+  cbind,
+  filtered_count_matrices
+)
+
+# ==============================================================================
+# Combine metadata
+# ==============================================================================
+
+metadata_df <- do.call(
+  rbind,
+  lapply(
+    filtered_results,
+    function(result) {
+      result$metadata
+    }
+  )
+)
+
+metadata_df <- metadata_df[
+  colnames(neurons_combined),
+  ,
+  drop = FALSE
+]
+
+if (!identical(
+  rownames(metadata_df),
+  colnames(neurons_combined)
+)) {
+  stop(
+    "The metadata rows do not match the count matrix columns."
+  )
+}
+
+# ==============================================================================
+# Add neuronal cell-type annotations
+# ==============================================================================
+
+neurons_df$cell_key <- paste(
+  neurons_df$cell,
+  neurons_df$Matrix,
+  sep = "_"
+)
+
+duplicated_keys <- unique(
+  neurons_df$cell_key[duplicated(neurons_df$cell_key)]
+)
+
+if (length(duplicated_keys) > 0) {
+
+  duplicated_annotations <- neurons_df[
+    neurons_df$cell_key %in% duplicated_keys,
+    c("cell_key", "Type")
+  ]
+
+  conflicting_keys <- duplicated_annotations |>
+    group_by(cell_key) |>
+    summarise(
+      number_of_types = n_distinct(Type),
+      .groups = "drop"
+    ) |>
+    filter(number_of_types > 1) |>
+    pull(cell_key)
+
+  if (length(conflicting_keys) > 0) {
+    stop(
+      "Conflicting cell-type annotations were detected for ",
+      length(conflicting_keys),
+      " cell-matrix identifiers."
+    )
+  }
+
+  warning(
+    length(duplicated_keys),
+    " duplicated cell-matrix identifiers were detected. ",
+    "Only the first occurrence will be retained."
+  )
+}
+
+annotation_df <- neurons_df[
+  !duplicated(neurons_df$cell_key),
+  c("cell_key", "Type")
+]
+
+type_index <- match(
+  metadata_df$cell_id,
+  annotation_df$cell_key
+)
+
+metadata_df$Type <- annotation_df$Type[type_index]
+metadata_df$Type[
+  is.na(metadata_df$Type) |
+    metadata_df$Type == ""
+] <- "Unknown"
+
+metadata_df$orig.ident <- factor(
+  metadata_df$orig.ident,
+  levels = matrix_order
+)
+
+# ==============================================================================
+# Create the final Seurat object
+# ==============================================================================
+
+neurons_seurat <- CreateSeuratObject(
+  counts = neurons_combined,
+  meta.data = metadata_df,
+  project = "Neurons",
+  min.cells = 0,
+  min.features = 0
+)
+
+# ==============================================================================
+# Validate the final neuronal object
+# ==============================================================================
+
+message(
+  "Total number of cells: ",
+  ncol(neurons_seurat)
+)
+
+message(
+  "Total number of genes: ",
+  nrow(neurons_seurat)
+)
+
+message(
+  "Cells with an unknown cell type: ",
+  sum(neurons_seurat$Type == "Unknown")
+)
+
+message(
+  "Number of matrices represented: ",
+  length(unique(neurons_seurat$orig.ident))
+)
+
+print(
+  table(
+    neurons_seurat$orig.ident,
+    useNA = "ifany"
+  )
+)
+
+print(
+  table(
+    neurons_seurat$Type,
+    useNA = "ifany"
+  )
+)
+
+# Confirm that all cell identifiers are unique
+stopifnot(
+  !anyDuplicated(colnames(neurons_seurat))
+)
+
+# Confirm that metadata and count matrix columns match
+stopifnot(
+  identical(
+    rownames(neurons_seurat@meta.data),
+    colnames(neurons_seurat)
+  )
+)
+
+# Check whether unexpected cell types are present
+expected_neuronal_types <- c(
+  "Excitatory.neurons",
+  "Inhibitory.neurons"
+)
+
+unexpected_cell_types <- setdiff(
+  unique(as.character(neurons_seurat$Type)),
+  c(expected_neuronal_types, "Unknown")
+)
+
+if (length(unexpected_cell_types) > 0) {
+  warning(
+    "Unexpected cell types were detected in the neuronal object: ",
+    paste(unexpected_cell_types, collapse = ", ")
+  )
+}
+
+# ==============================================================================
+# Define cell-type colors
+# ==============================================================================
+
+cell_colors <- c(
+  "Excitatory.neurons" = "#1e78b3",
+  "Inhibitory.neurons" = "#ff3f3f",
+  "Astrocytes" = "#00858a",
+  "Microglial.cells" = "#683a99",
+  "OPC" = "#ffa300",
+  "Oligodendrocytes" = "#339e2b"
+)
+
+
+# ==============================================================================
+# Generate one combined raw pseudobulk matrix
+# ==============================================================================
+
+create_combined_pseudobulk <- function(
+    seurat_object,
+    expected_cell_types,
+    sample_order,
+    output_directory,
+    output_filename,
+    summary_filename
+) {
+  dir.create(output_directory, recursive = TRUE, showWarnings = FALSE)
+
+  raw_counts <- get_counts(seurat_object)
+  metadata <- seurat_object@meta.data
+
+  stopifnot(
+    identical(rownames(metadata), colnames(raw_counts))
+  )
+
+  metadata$orig.ident <- as.character(metadata$orig.ident)
+  metadata$Type <- as.character(metadata$Type)
+
+  output_gene_names <- gsub("\\.", "-", rownames(raw_counts))
+
+  if (anyDuplicated(output_gene_names)) {
+    stop("Gene-name standardization generated duplicated identifiers.")
+  }
+
+  pseudobulk_blocks <- list()
+  cell_summary <- list()
+
+  for (cell_type in expected_cell_types) {
+    represented_samples <- sample_order[
+      vapply(
+        sample_order,
+        function(sample_name) {
+          any(
+            metadata$orig.ident == sample_name &
+              metadata$Type == cell_type
+          )
+        },
+        logical(1)
+      )
+    ]
+
+    if (length(represented_samples) == 0) {
+      stop("No samples contained cells annotated as: ", cell_type)
+    }
+
+    missing_samples <- setdiff(sample_order, represented_samples)
+    if (length(missing_samples) > 0) {
+      warning(
+        "Samples without ", cell_type, ": ",
+        paste(missing_samples, collapse = ", ")
+      )
+    }
+
+    block <- vapply(
+      represented_samples,
+      function(sample_name) {
+        selected_cells <- rownames(metadata)[
+          metadata$orig.ident == sample_name &
+            metadata$Type == cell_type
+        ]
+
+        Matrix::rowSums(
+          raw_counts[, selected_cells, drop = FALSE]
+        )
+      },
+      numeric(nrow(raw_counts))
+    )
+
+    if (is.null(dim(block))) {
+      block <- matrix(block, ncol = 1)
+    }
+
+    rownames(block) <- rownames(raw_counts)
+    colnames(block) <- paste(
+      represented_samples,
+      cell_type,
+      sep = "-"
+    )
+    storage.mode(block) <- "integer"
+
+    pseudobulk_blocks[[cell_type]] <- block
+
+    cell_summary[[cell_type]] <- data.frame(
+      Sample = represented_samples,
+      CellType = cell_type,
+      NumberOfCells = vapply(
+        represented_samples,
+        function(sample_name) {
+          sum(
+            metadata$orig.ident == sample_name &
+              metadata$Type == cell_type
+          )
+        },
+        integer(1)
+      ),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  combined_pseudobulk <- do.call(cbind, pseudobulk_blocks)
+
+  output_table <- data.frame(
+    Gene = output_gene_names,
+    combined_pseudobulk,
+    check.names = FALSE
+  )
+
+  write.table(
+    output_table,
+    file = file.path(output_directory, output_filename),
+    sep = "\t",
+    quote = FALSE,
+    row.names = FALSE
+  )
+
+  write.table(
+    do.call(rbind, cell_summary),
+    file = file.path(output_directory, summary_filename),
+    sep = "\t",
+    quote = FALSE,
+    row.names = FALSE
+  )
+
+  saveRDS(
+    combined_pseudobulk,
+    file = file.path(
+      output_directory,
+      sub("\\.tsv$", ".rds", output_filename)
+    )
+  )
+
+  message(
+    "Combined neuronal pseudobulk written with ",
+    nrow(combined_pseudobulk), " genes and ",
+    ncol(combined_pseudobulk), " sample-cell-type columns."
+  )
+
+  invisible(combined_pseudobulk)
+}
+
+neuronal_pseudobulk_matrix <- create_combined_pseudobulk(
+  seurat_object = neurons_seurat,
+  expected_cell_types = expected_neuronal_types,
+  sample_order = matrix_order,
+  output_directory = "TLEPaper/Output/Pseudobulk/Neurons",
+  output_filename = "neurons_combined_pseudobulk_counts.tsv",
+  summary_filename = "neurons_pseudobulk_cell_numbers.tsv"
+)
+
+saveRDS(
+  neurons_seurat,
+  "TLEPaper/Output/Pseudobulk/Neurons/neurons_annotated_seurat.rds"
+)
+
+gc()

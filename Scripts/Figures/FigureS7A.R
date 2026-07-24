@@ -3,7 +3,6 @@ library(tidyr)
 library(dplyr)
 library(readr)
 
-# Datos
 data <- data.frame(
   SizeRange = c("1-10", "10-50","50-100", "100-1000", "1000-10000", 
                 "10000-100000"),
@@ -15,7 +14,6 @@ data <- data.frame(
   Inv_Hom = c(0, 0, 0, 5, 4, 0)
 )
 
-# Transformar a largo
 data_long <- data %>%
   pivot_longer(
     cols = -SizeRange,
@@ -28,7 +26,6 @@ data_long <- data %>%
     Zygosity = recode(Zygosity, Het = "Heterozygous", Hom = "Homozygous")
   )
 
-# Definir niveles y expandir
 all_ranges <- c("1-10", "10-50",
                 "50-100", "100-1000", "1000-10000", "10000-100000")
 all_types <- c("Deletions", "Insertions", "Inversions")
@@ -48,7 +45,6 @@ complete_data <- expand.grid(
     Zygosity = factor(Zygosity, levels = all_zygosities)
   )
 
-# Graficar sin alpha
 ggplot(complete_data, aes(x = SizeRange, y = Count, fill = Zygosity)) +
   geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
   facet_wrap(~Type) +

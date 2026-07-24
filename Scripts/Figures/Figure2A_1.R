@@ -2,7 +2,7 @@ library(ggplot2)
 library(reshape2)
 library(dplyr)
 
-# Definir los datos
+# Data
 cell_types <- c("Excitatory.neurons", "Inhibitory.neurons")
 samples <- c("Biopsy", "c_p1", "c_p3", "c_p4", "CTR215", "CTR240", "GTS217_2", "GTS219", "GTS233", 
              "ep_p1", "ep_p2", "ep_p3", "HB26", "HB52", "HB53", "HB56", "HB65", 
@@ -15,10 +15,10 @@ data_matrix <- matrix(c(
 
 
 
-# Convertir la matriz a formato largo
+# Transform matris to long format
 df_long <- melt(data_matrix, varnames = c("Cell Type", "Sample"), value.name = "Count")
 
-# Definir grupos de muestras
+# Define groups
 control_samples <- c("Biopsy", "c_p1", "c_p3", "c_p4", "CTR215", "CTR240", "GTS217_2", "GTS219", "GTS233")
 tle_samples <- c("ep_p1", "ep_p2", "ep_p3", "HB26", "HB52", "HB53", "HB56", "HB65")
 re_samples <- c("P010F", "P010P", "P018", "P020", "P024", "P025")
@@ -30,33 +30,33 @@ df_long <- df_long %>%
     Sample %in% re_samples ~ "RE"
   ))
 
-# Mantener el orden de las muestras
+# Keep samples order
 df_long$Sample <- factor(df_long$Sample, levels = c(control_samples, tle_samples, re_samples))
 
-# Calcular el total por muestra
+# per sample total
 df_long <- df_long %>%
   group_by(Sample) %>%
   mutate(Total = sum(Count)) %>%
   ungroup()
 
-# Calcular el porcentaje de cada tipo celular
+# Per-cellular type percentage
 df_long <- df_long %>%
   mutate(Percentage = Count / Total)
 write.csv(df_long,"~/Desktop/2A.csv")
-# Definir colores para los tipos celulares
+
 cell_colors <- c(
   "Excitatory.neurons" = "#1e78b3",
   "Inhibitory.neurons" = "#ff3f3f"
 )
 
-# Definir colores para los grupos
+
 group_colors <- c(
   "Control" = "#2ca02c",
   "TLE-affected" = "#ff7f0e",
   "RE" = "#d62728"
 )
 
-# Crear gráfico con barras acumuladas y colores diferenciados por tipo celular
+# Stacked barplot
 ggplot(df_long, aes(x = Sample, y = Percentage, fill = `Cell Type`)) +
   geom_bar(stat = "identity") +
   scale_fill_manual(values = cell_colors) +

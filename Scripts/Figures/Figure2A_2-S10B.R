@@ -1,9 +1,6 @@
 library(ggplot2)
 library(data.table)
 
-# -------------------------
-# Orden de donors (para la leyenda)
-# -------------------------
 donor_levels_neurons <- c(
   "Biopsy","c_p1","c_p3","c_p4",
   "GTS217_2","GTS219","GTS233","CTR215","CTR240",
@@ -12,13 +9,11 @@ donor_levels_neurons <- c(
   "P010","P018","P020","P024","P025"
 )
 
-# Paleta contrastante para muchos donors
 contrast_palette <- function(n) {
   h <- seq(0, 360, length.out = n + 1)[1:n]
   grDevices::hcl(h = h, c = 100, l = 55)
 }
 
-# Tema común
 theme_tsne_axes <- function(base_size = 14) {
   theme_classic(base_size = base_size) +
     theme(
@@ -30,9 +25,6 @@ theme_tsne_axes <- function(base_size = 14) {
     )
 }
 
-# -------------------------
-# Carga común del CSV
-# -------------------------
 load_tsne_neurons <- function(filepath) {
   df <- fread(filepath)
   
@@ -54,7 +46,7 @@ load_tsne_neurons <- function(filepath) {
 }
 
 # -------------------------
-# 1) Plot por Type (tu función original extendida)
+# 1) per type plot  
 # -------------------------
 plot_tsne_by_type <- function(filepath) {
   df <- load_tsne_neurons(filepath)
@@ -80,7 +72,7 @@ plot_tsne_by_type <- function(filepath) {
 }
 
 # -------------------------
-# 2) Plot por Group
+# 2) per Group Plot 
 # -------------------------
 plot_tsne_by_group <- function(filepath) {
   df <- load_tsne_neurons(filepath)
@@ -103,7 +95,7 @@ plot_tsne_by_group <- function(filepath) {
 }
 
 # -------------------------
-# 3) Plot por Donor
+# 3) per Donor Plot
 # -------------------------
 plot_tsne_by_donor <- function(filepath) {
   df <- load_tsne_neurons(filepath)
@@ -124,7 +116,7 @@ plot_tsne_by_donor <- function(filepath) {
 }
 
 # -------------------------
-# Ejemplo de uso
+# usage
 # -------------------------
 filepath <- "/home/jorge-diaz/Desktop/tsnellCellsMerged/tSNE_Neurons_coordinates.csv"
 

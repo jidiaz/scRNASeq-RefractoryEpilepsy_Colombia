@@ -24,7 +24,7 @@ final_table_long <- final_table %>%
     )
   )
 
-# Seleccionar top 60 genes por categoría
+# top 60 genes 
 top_genes <- final_table_long %>%
   group_by(Category, X) %>%
   summarise(mean_abs_log2FC = mean(abs(log2FC), na.rm = TRUE), .groups = "drop") %>%
@@ -32,11 +32,9 @@ top_genes <- final_table_long %>%
   slice_max(order_by = mean_abs_log2FC, n = 60) %>%
   ungroup()
 
-# Filtrar solo top 60
 final_filt <- final_table_long %>%
   semi_join(top_genes, by = c("Category", "X"))
 
-# Reordenar genes
 gene_order <- final_filt %>%
   group_by(X) %>%
   summarise(mean_log2FC = mean(log2FC, na.rm = TRUE)) %>%
@@ -45,7 +43,6 @@ gene_order <- final_filt %>%
 
 final_filt$X <- factor(final_filt$X, levels = gene_order)
 
-# Colores
 cell_colors <- c(
   "Excitatory.neurons" = "#1e78b3",
   "Inhibitory.neurons" = "#ff3f3f",
@@ -74,7 +71,6 @@ p <- ggplot(final_filt, aes(x = log2FC, y = X, fill = Cell_Type)) +
 
 p
 
-# Guardado con mayor altura
 ggsave("DEG_glial_barplot_top60.png",
        plot = p,
        width = 14,

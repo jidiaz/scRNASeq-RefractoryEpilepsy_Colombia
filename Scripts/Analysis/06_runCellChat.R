@@ -1,135 +1,74 @@
 #!/usr/bin/env Rscript
 
-# ============================================================
-# CellChat analysis:
-# - Global object
-# - Analysis per sample/replicate
-# - PPI network smoothing
-# - Population-size correction
-# - 10,000 permutations
-# - Benjamini-Hochberg correction
-# ============================================================
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(CellChat)
+  library(patchwork)
+  library(Matrix)
+})
 
-library(Seurat)
-library(dplyr)
-library(CellChat)
-library(patchwork)
-library(Matrix)
-
-
-# 0. Analysis parameters
-
-
+# Analysis parameters
 NBOOT <- 1000
 SEED_USE <- 1
 MIN_CELLS <- 10
 FDR_THRESHOLD <- 0.05
-
-# TRUE:
-# Includes ni * nj / n^2 in the CellChat communication score.
 USE_POPULATION_SIZE <- TRUE
-
-# FALSE in computeCommunProb:
-# Uses the expression matrix smoothed over the PPI network.
 USE_RAW_EXPRESSION <- FALSE
 
+# Input and output
+annotation_file <- "cellchat/RE_FullHPA.csv"
+output_dir <- "cellchat/Output"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
+sample_paths <- list(
+  RE010_frontal = "010_frontal/filtered_feature_bc_matrix/",
+  RE010_parietal = "010_parietal/filtered_feature_bc_matrix/",
+  RE018 = "018/filtered_feature_bc_matrix/",
+  RE020 = "020/filtered_feature_bc_matrix/",
+  RE024 = "024/filtered_feature_bc_matrix/",
+  RE025 = "025/filtered_feature_bc_matrix/"
+)
 
-# 1. Annotation file
-
-
+# Read cell annotations
 annot <- read.delim(
-  "cellchat/RE_FullHPA.csv",
+  annotation_file,
   sep = "\t",
   header = TRUE,
   check.names = FALSE,
   stringsAsFactors = FALSE
 )
 
-colnames(annot) <- c("Matrix", "cell", "Type")
-
-# Basic annotation checks
-stopifnot(
-  all(c("Matrix", "cell", "Type") %in% colnames(annot))
+colnames(annot) <- c(
+  "Matrix",
+  "cell",
+  "Type"
 )
 
-if (anyNA(annot$Matrix) || anyNA(annot$cell) || anyNA(annot$Type)) {
-  warning("The annotation file contains missing values.")
-}
+# Load one sample
+load_sample <- function(sample_name, matrix_path) {
 
+  cat("Loading:", sample_name, "\n")
 
-
-# 2. Sample paths
-
-
-sample_paths <- list(
-  RE010_frontal  = "010_frontal/filtered_feature_bc_matrix/",
-  RE010_parietal = "010_parietal/filtered_feature_bc_matrix/",
-  RE018          = "018/filtered_feature_bc_matrix/",
-  RE020          = "020/filtered_feature_bc_matrix/",
-  RE024          = "024/filtered_feature_bc_matrix/",
-  RE025          = "025/filtered_feature_bc_matrix/"
-)
-
-missing_paths <- names(sample_paths)[
-  !vapply(sample_paths, dir.exists, logical(1))
-]
-
-if (length(missing_paths) > 0) {
-  stop(
-    "The following matrix directories do not exist: ",
-    paste(missing_paths, collapse = ", ")
+  counts <- Read10X(
+    data.dir = matrix_path
   )
-}
-
-
-
-# 3. Load one sample
-
-
-load_re_sample <- function(
-  matrix_name,
-  matrix_path,
-  annot_table
-) {
-
-  message("Loading sample: ", matrix_name)
-
-  counts <- Read10X(data.dir = matrix_path)
 
   obj <- CreateSeuratObject(
     counts = counts,
-    project = matrix_name
+    project = sample_name
   )
 
-  annot_sample <- annot_table %>%
-    filter(Matrix == matrix_name) %>%
-    distinct(cell, .keep_all = TRUE)
-
-  if (nrow(annot_sample) == 0) {
-    stop(
-      "No annotation records were found for sample: ",
-      matrix_name
+  annot_sample <- annot |>
+    filter(Matrix == sample_name) |>
+    distinct(
+      cell,
+      .keep_all = TRUE
     )
-  }
 
   cells_to_keep <- intersect(
     colnames(obj),
     annot_sample$cell
-  )
-
-  if (length(cells_to_keep) == 0) {
-    stop(
-      "No shared cell barcodes were found for sample: ",
-      matrix_name
-    )
-  }
-
-  message(
-    "  Annotated cells retained: ",
-    length(cells_to_keep),
-    " / ",
-    ncol(obj)
   )
 
   obj <- subset(
@@ -139,61 +78,44 @@ load_re_sample <- function(
 
   rownames(annot_sample) <- annot_sample$cell
 
-  # Metadata
-  obj$sample <- matrix_name
-  obj$samples <- matrix_name
-  obj$replicate_id <- matrix_name
+  obj$sample <- sample_name
+  obj$samples <- sample_name
+  obj$replicate_id <- sample_name
 
   obj$celltype <- annot_sample[
     colnames(obj),
-    "Type",
-    drop = TRUE
+    "Type"
   ]
 
-  obj$patient <- case_when(
-    grepl("^RE010", matrix_name) ~ "RE010",
-    TRUE ~ matrix_name
+  obj$patient <- ifelse(
+    grepl("^RE010", sample_name),
+    "RE010",
+    sample_name
   )
 
   obj$region <- case_when(
-    matrix_name == "RE010_frontal" ~ "frontal",
-    matrix_name == "RE010_parietal" ~ "parietal",
+    sample_name == "RE010_frontal" ~ "frontal",
+    sample_name == "RE010_parietal" ~ "parietal",
     TRUE ~ NA_character_
   )
 
-  if (anyNA(obj$celltype)) {
-    stop(
-      "Missing cell-type annotations remain in sample: ",
-      matrix_name
-    )
-  }
-
-  return(obj)
+  obj
 }
 
-
-
-# 4. Load all samples
-
-
+# Load all samples
 obj_list <- lapply(
   names(sample_paths),
   function(sample_name) {
-    load_re_sample(
-      matrix_name = sample_name,
-      matrix_path = sample_paths[[sample_name]],
-      annot_table = annot
+    load_sample(
+      sample_name,
+      sample_paths[[sample_name]]
     )
   }
 )
 
 names(obj_list) <- names(sample_paths)
 
-
-
-# 5. Merge samples without collapsing sample identities
-
-
+# Merge samples
 RE_all <- merge(
   x = obj_list[[1]],
   y = obj_list[-1],
@@ -201,391 +123,99 @@ RE_all <- merge(
   project = "RE_all"
 )
 
-# Ensure that CellChat finds the expected column.
 RE_all$samples <- RE_all$replicate_id
 
-
-
-# 6. Metadata checks
-
-
-cat("\n===== CELLS PER SAMPLE =====\n")
+cat("\nCells per sample\n")
 print(table(RE_all$sample))
 
-cat("\n===== CELLS PER REPLICATE =====\n")
-print(table(RE_all$replicate_id))
-
-cat("\n===== CELLS PER PATIENT =====\n")
-print(table(RE_all$patient))
-
-cat("\n===== CELLS PER REGION =====\n")
-print(table(RE_all$region, useNA = "ifany"))
-
-cat("\n===== CELLS PER CELL TYPE =====\n")
+cat("\nCells per cell type\n")
 print(table(RE_all$celltype))
 
-cat("\n===== SAMPLE COLUMN USED BY CELLCHAT =====\n")
-print(table(RE_all$samples))
-
-if (anyNA(RE_all$celltype)) {
-  stop("Missing values were found in RE_all$celltype.")
-}
-
-
-
-# 7. Normalize for CellChat
-
-
+# Normalize data
 DefaultAssay(RE_all) <- "RNA"
 
-RE_all <- NormalizeData(
-  RE_all,
-  normalization.method = "LogNormalize",
-  scale.factor = 10000,
-  verbose = TRUE
-)
+RE_all <- NormalizeData(RE_all,normalization.method = "LogNormalize",scale.factor = 10000)
 
-# Required for Seurat v5 merged layers
-RE_all <- JoinLayers(
-  RE_all,
-  assay = "RNA"
-)
+RE_all <- JoinLayers(RE_all,assay = "RNA")
 
-data_matrix <- GetAssayData(
-  RE_all,
-  assay = "RNA",
-  layer = "data"
-)
+saveRDS(RE_all,file.path(output_dir,"RE_all_annotated_for_CellChat.rds"))
 
-cat("\n===== NORMALIZED MATRIX =====\n")
-print(dim(data_matrix))
-
-cat("\n===== METADATA ROWS =====\n")
-print(nrow(RE_all@meta.data))
-
-cells_match <- identical(
-  colnames(data_matrix),
-  rownames(RE_all@meta.data)
-)
-
-cat("\n===== EXPRESSION/METADATA CELL ORDER MATCH =====\n")
-print(cells_match)
-
-if (!cells_match) {
-  stop(
-    "The order of cells in the normalized matrix does not match ",
-    "the order in the metadata."
-  )
-}
-
-saveRDS(
-  RE_all,
-  "RE_all_annotated_for_CellChat.rds"
-)
-
-
-
-# 8. Prepare PPI network
-
-
-# Your installed smoothData() produced an error with dgCMatrix.
-# Convert PPI.human into a base R dense matrix once.
-
+# CellChat smoothData requires a base matrix
 PPI_human_dense <- as.matrix(PPI.human)
 
-cat("\n===== PPI MATRIX =====\n")
-print(class(PPI_human_dense))
-print(dim(PPI_human_dense))
+storage.mode(PPI_human_dense) <- "numeric"
 
-if (!is.matrix(PPI_human_dense)) {
-  stop("PPI_human_dense was not converted into a base R matrix.")
-}
+# Adjust CellChat p-values
+adjust_cellchat_pvalues <- function(cellchat_object) {
 
-if (!is.numeric(PPI_human_dense)) {
-  storage.mode(PPI_human_dense) <- "numeric"
-}
+  raw_pvalues <- cellchat_object@net$pval
 
-
-
-# 9. Helper: BH correction for CellChat p-values
-
-
-adjust_cellchat_pvalues_BH <- function(
-  cellchat_object,
-  method = "BH"
-) {
-
-  if (is.null(cellchat_object@net$pval)) {
-    stop(
-      "The CellChat object does not contain @net$pval. ",
-      "computeCommunProb() must finish successfully first."
-    )
-  }
-
-  pval_raw <- cellchat_object@net$pval
-
-  if (length(pval_raw) == 0) {
-    stop("The @net$pval array is empty.")
-  }
-
-  if (is.null(dim(pval_raw))) {
-    stop("@net$pval is not a multidimensional array.")
-  }
-
-  # Create an array with exactly the same dimensions and dimnames.
-  pval_adjusted <- array(
+  adjusted_pvalues <- array(
     NA_real_,
-    dim = dim(pval_raw),
-    dimnames = dimnames(pval_raw)
+    dim = dim(raw_pvalues),
+    dimnames = dimnames(raw_pvalues)
   )
 
-  valid_tests <- is.finite(pval_raw)
+  valid <- is.finite(raw_pvalues)
 
-  if (!any(valid_tests)) {
-    stop("No finite p-values were found in @net$pval.")
-  }
-
-  # BH is performed jointly over all valid tests in this CellChat object:
-  # source cell type × target cell type × ligand-receptor pair.
-  pval_adjusted[valid_tests] <- p.adjust(
-    pval_raw[valid_tests],
-    method = method
-  )
-
-  # @net is a list, so an additional element can be retained.
-  cellchat_object@net$pval_raw <- pval_raw
-  cellchat_object@net$pval <- pval_adjusted
-
-  raw_significant <- sum(
-    pval_raw < FDR_THRESHOLD,
-    na.rm = TRUE
-  )
-
-  adjusted_significant <- sum(
-    pval_adjusted < FDR_THRESHOLD,
-    na.rm = TRUE
-  )
-
-  cat("\n===== MULTIPLE-TESTING CORRECTION =====\n")
-  cat("Method:", method, "\n")
-  cat(
-    "Number of finite tests:",
-    sum(valid_tests),
-    "\n"
-  )
-  cat(
-    "Raw p-values <",
-    FDR_THRESHOLD,
-    ":",
-    raw_significant,
-    "\n"
-  )
-  cat(
-    "Adjusted p-values <",
-    FDR_THRESHOLD,
-    ":",
-    adjusted_significant,
-    "\n"
-  )
-
-  return(cellchat_object)
-}
-
-
-
-# 10. Helper: validate CellChat probability arrays
-
-
-validate_cellchat_probabilities <- function(cellchat_object) {
-
-  if (is.null(cellchat_object@net$prob)) {
-    stop("The CellChat object does not contain @net$prob.")
-  }
-
-  if (is.null(cellchat_object@net$pval)) {
-    stop("The CellChat object does not contain @net$pval.")
-  }
-
-  if (length(cellchat_object@net$prob) == 0) {
-    stop("@net$prob is empty.")
-  }
-
-  if (length(cellchat_object@net$pval) == 0) {
-    stop("@net$pval is empty.")
-  }
-
-  cat("\n===== CELLCHAT NETWORK DIMENSIONS =====\n")
-  cat("@net$prob:\n")
-  print(dim(cellchat_object@net$prob))
-
-  cat("@net$pval:\n")
-  print(dim(cellchat_object@net$pval))
-
-  cat("\nSummary of communication scores:\n")
-  print(summary(as.vector(cellchat_object@net$prob)))
-
-  cat("\nSummary of p-values:\n")
-  print(summary(as.vector(cellchat_object@net$pval)))
-
-  invisible(TRUE)
-}
-
-
-
-# 11. Helper: run the complete CellChat inference
-
-
-run_cellchat_inference <- function(
-  seurat_object,
-  object_name,
-  ppi_matrix,
-  nboot = NBOOT,
-  seed_use = SEED_USE,
-  min_cells = MIN_CELLS,
-  population_size = USE_POPULATION_SIZE
-) {
-
-  cat(
-    "\n\n============================================================\n",
-    "Running CellChat: ", object_name, "\n",
-    "============================================================\n",
-    sep = ""
-  )
-
-  # Ensure CellChat sample metadata are present.
-  if (!"samples" %in% colnames(seurat_object@meta.data)) {
-    seurat_object$samples <- object_name
-  }
-
-  cc <- createCellChat(
-    object = seurat_object,
-    group.by = "celltype"
-  )
-
-  cc@DB <- CellChatDB.human
-
-  # Restrict expression matrix to signaling genes.
-  cc <- subsetData(cc)
-
-  # Identify overexpressed signaling genes.
-  cc <- identifyOverExpressedGenes(cc)
-
-  # Identify overexpressed ligand-receptor interactions.
-  cc <- identifyOverExpressedInteractions(cc)
-
-  cat(
-    "\nNumber of candidate ligand-receptor interactions: ",
-    nrow(cc@LR$LRsig),
-    "\n",
-    sep = ""
-  )
-
-  if (nrow(cc@LR$LRsig) == 0) {
-    stop(
-      "No ligand-receptor interactions were identified for: ",
-      object_name
-    )
-  }
-
-  # Propagate/smooth expression over the PPI network.
-  cc <- smoothData(
-    cc,
-    adj = ppi_matrix
-  )
-
-  # Check that the smoothed matrix exists.
-  smooth_slots <- grep(
-    "smooth|project",
-    slotNames(cc),
-    value = TRUE,
-    ignore.case = TRUE
-  )
-
-  cat("\nSlots related to smoothed/projected data:\n")
-  print(smooth_slots)
-
-  # Infer communication scores and permutation p-values.
-  cc <- computeCommunProb(
-    cc,
-    type = "triMean",
-    raw.use = USE_RAW_EXPRESSION,
-    population.size = population_size,
-    nboot = nboot,
-    seed.use = seed_use,
-    Kh = 0.5,
-    n = 1
-  )
-
-  validate_cellchat_probabilities(cc)
-
-  # Apply BH over all source × target × LR tests in this object.
-  cc <- adjust_cellchat_pvalues_BH(
-    cc,
+  adjusted_pvalues[valid] <- p.adjust(
+    raw_pvalues[valid],
     method = "BH"
   )
 
-  # Remove communications involving cell groups with < min.cells.
-  # This is applied after BH so the multiple-testing family is not
-  # defined by a later minimum-cell filtering step.
-  cc <- filterCommunication(
-    cc,
-    min.cells = min_cells
-  )
+  cellchat_object@net$pval_raw <- raw_pvalues
+  cellchat_object@net$pval <- adjusted_pvalues
 
-  # Pathway probabilities are now calculated using the adjusted
-  # p-values stored in cc@net$pval.
-  cc <- computeCommunProbPathway(
-    cc,
-    thresh = FDR_THRESHOLD
-  )
+  cat("Significant interactions before BH:",sum(raw_pvalues < FDR_THRESHOLD,na.rm = TRUE),"\n")
 
-  # Aggregate count and strength networks using adjusted p-values.
-  cc <- aggregateNet(
-    cc,
-    thresh = FDR_THRESHOLD
-  )
+  cat("Significant interactions after BH:",sum(adjusted_pvalues < FDR_THRESHOLD,na.rm = TRUE),"\n")
 
-  cat(
-    "\nCompleted CellChat analysis for: ",
-    object_name,
-    "\n",
-    sep = ""
-  )
-
-  return(cc)
+  cellchat_object
 }
 
+# Run CellChat
+run_cellchat <- function(seurat_object,object_name) {
 
-# ============================================================
-# 12. A: global CellChat object
-# ============================================================
+  cat("\nRunning CellChat:",object_name,"\n")
 
-cellchat_RE <- run_cellchat_inference(
-  seurat_object = RE_all,
-  object_name = "RE_global",
-  ppi_matrix = PPI_human_dense,
-  nboot = NBOOT,
-  seed_use = SEED_USE,
-  min_cells = MIN_CELLS,
-  population_size = USE_POPULATION_SIZE
+  seurat_object$samples <- object_name
+
+  cellchat <- createCellChat(object = seurat_object,group.by = "celltype")
+
+  cellchat@DB <- CellChatDB.human
+
+  cellchat <- subsetData(cellchat)
+
+  cellchat <- identifyOverExpressedGenes(cellchat)
+
+  cellchat <- identifyOverExpressedInteractions(cellchat)
+
+  cat("Candidate ligand-receptor interactions:",nrow(cellchat@LR$LRsig),"\n")
+
+  cellchat <- smoothData(cellchat,adj = PPI_human_dense)
+
+  cellchat <- computeCommunProb(cellchat,type = "triMean",raw.use = USE_RAW_EXPRESSION,population.size = USE_POPULATION_SIZE,nboot = NBOOT,seed.use = SEED_USE,Kh = 0.5,n = 1)
+
+  cellchat <- adjust_cellchat_pvalues(cellchat)
+
+  cellchat <- filterCommunication(cellchat,min.cells = MIN_CELLS)
+
+  cellchat <- computeCommunProbPathway(cellchat,thresh = FDR_THRESHOLD)
+
+  cellchat <- aggregateNet(cellchat,thresh = FDR_THRESHOLD)
+
+  cellchat
+}
+
+# Global CellChat analysis
+cellchat_RE <- run_cellchat(
+  RE_all,
+  "RE_global"
 )
 
-saveRDS(
-  cellchat_RE,
-  "CellChat_RE_global_PPI_popsize_10kperm_BH.rds"
-)
+saveRDS(cellchat_RE,file.path(output_dir,"CellChat_RE_global.rds"))
 
-# Optional alias using your original filename.
-saveRDS(
-  cellchat_RE,
-  "CellChat_RE_global.rds"
-)
-
-
-# ============================================================
-# 13. B: CellChat per sample/replicate
-# ============================================================
-
+# CellChat analysis by replicate
 RE_split <- SplitObject(
   RE_all,
   split.by = "replicate_id"
@@ -595,53 +225,20 @@ cellchat_list <- lapply(
   names(RE_split),
   function(sample_name) {
 
-    obj <- RE_split[[sample_name]]
-
-    # Every cell in this object belongs to one sample.
-    obj$samples <- sample_name
-
-    run_cellchat_inference(
-      seurat_object = obj,
-      object_name = sample_name,
-      ppi_matrix = PPI_human_dense,
-      nboot = NBOOT,
-      seed_use = SEED_USE,
-      min_cells = MIN_CELLS,
-      population_size = USE_POPULATION_SIZE
+    run_cellchat(
+      RE_split[[sample_name]],
+      sample_name
     )
   }
 )
 
 names(cellchat_list) <- names(RE_split)
 
-saveRDS(
-  cellchat_list,
-  "CellChat_RE_by_replicate_PPI_popsize_10kperm_BH.rds"
-)
+saveRDS(cellchat_list,file.path(output_dir,"CellChat_RE_by_replicate.rds"))
 
-# Optional alias using your original filename.
-saveRDS(
-  cellchat_list,
-  "CellChat_RE_by_replicate.rds"
-)
+# Merge replicate-level CellChat objects
+cellchat_merged <- mergeCellChat(cellchat_list,add.names = names(cellchat_list)
 
+saveRDS(cellchat_merged,file.path(output_dir,"CellChat_RE_merged_replicates.rds"))
 
-# ============================================================
-# 14. Merge CellChat objects by sample
-# ============================================================
-
-cellchat_merged <- mergeCellChat(
-  cellchat_list,
-  add.names = names(cellchat_list)
-)
-
-saveRDS(
-  cellchat_merged,
-  "CellChat_RE_merged_replicates_PPI_popsize_10kperm_BH.rds"
-)
-
-# Optional alias using your original filename.
-saveRDS(
-  cellchat_merged,
-  "CellChat_RE_merged_replicates.rds"
-)
+cat("\nCellChat analysis completed\n")

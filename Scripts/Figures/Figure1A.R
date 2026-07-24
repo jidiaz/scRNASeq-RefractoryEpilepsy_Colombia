@@ -2,7 +2,7 @@ library(ggplot2)
 library(tidyr)
 library(dplyr)
 
-# Datos originales
+# Original Data
 datos <- data.frame(
   CellType = c("Excitatory.neurons", "Inhibitory.neurons", "Astrocytes", 
                "Microglial.cells", "OPC", "Oligodendrocytes", "Others"),
@@ -14,14 +14,14 @@ datos <- data.frame(
   P025  = c(467, 222, 82, 452, 213, 2552, 30)
 )
 
-# Mapeo región por muestra
+# per-sample region mapping
 region_map <- data.frame(
   Sample = c("P010F","P010P","P018","P020","P024","P025"),
   Region = c("Frontal","Parietal","Frontal","Fronto-temporal","NR","Fronto-central"),
   stringsAsFactors = FALSE
 )
 
-# Colores
+# Colors
 colores <- c(
   "Excitatory.neurons" = "#1e78b3",
   "Inhibitory.neurons" = "#ff3f3f",
@@ -32,7 +32,7 @@ colores <- c(
   "Others"            = "#999999"
 )
 
-# Transformación y proporciones
+# Transformation and proportions
 datos_largos <- datos %>%
   pivot_longer(-CellType, names_to = "Sample", values_to = "Valor") %>%
   left_join(region_map, by = "Sample") %>%
@@ -41,17 +41,17 @@ datos_largos <- datos %>%
   ungroup() %>%
   mutate(SampleLabel = paste0(Region, "\n", Sample))
 
-# Asegurar orden manual de las muestras (según orden de entrada)
+# manual order for samples
 orden_muestras <- datos_largos %>%
   distinct(Sample, SampleLabel) %>%
   left_join(region_map, by = "Sample") %>%
   arrange(factor(Region, levels = c("Frontal", "Parietal", "Fronto-temporal", "Fronto-central", "NR"))) %>%
   pull(SampleLabel)
 
-# Aplicar orden al eje x
+# Apply order
 datos_largos$SampleLabel <- factor(datos_largos$SampleLabel, levels = orden_muestras)
 
-# Gráfico
+# Graph
 ggplot(datos_largos, aes(x = SampleLabel, y = Proporcion, fill = CellType)) +
   geom_bar(stat = "identity") +
   scale_fill_manual(values = colores) +

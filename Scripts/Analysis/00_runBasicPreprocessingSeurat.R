@@ -1,23 +1,16 @@
 #!/usr/bin/env Rscript
 
-
 library(Seurat)
-library(SeuratObject)
 library(SingleCellExperiment)
 library(scDblFinder)
-library(SummarizedExperiment)
-library(Matrix)
 library(ggplot2)
 library(patchwork)
 library(dplyr)
 
-# ==============================================================================
-# Project configuration
-# ==============================================================================
-
 setwd("~/RE-Project/")
 
-re_input_directories <- c(
+# Sample paths
+sample_paths <- c(
   RE010_frontal = "010_frontal/filtered_feature_bc_matrix/",
   RE010_parietal = "010_parietal/filtered_feature_bc_matrix/",
   RE018 = "018/filtered_feature_bc_matrix/",
@@ -26,816 +19,246 @@ re_input_directories <- c(
   RE025 = "025/filtered_feature_bc_matrix/"
 )
 
-preprocessing_output_root <- "Output/RE_preprocessing"
+output_dir <- "Output/RE_preprocessing"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
-read_10x_seurat <- function(path, sample_name) {
-  if (!dir.exists(path)) {
-    stop("10X input directory not found for ", sample_name, ": ", path)
-  }
+# Save basic QC plots
+save_qc_plots <- function(obj, folder, name) {
+  p1 <- VlnPlot(
+    obj,
+    features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+    ncol = 3,
+    pt.size = 0
+  )
 
+  ggsave(
+    file.path(folder, paste0(name, "_QC.png")),
+    p1,
+    width = 12,
+    height = 6,
+    dpi = 600
+  )
+
+  p2 <- FeatureScatter(obj, "nCount_RNA", "percent.mt")
+  p3 <- FeatureScatter(obj, "nCount_RNA", "nFeature_RNA")
+
+  ggsave(
+    file.path(folder, paste0(name, "_scatter.png")),
+    p2 + p3,
+    width = 12,
+    height = 6,
+    dpi = 600
+  )
+}
+
+# Process one sample
+process_sample <- function(path, sample_name) {
+
+  cat("\nProcessing:", sample_name, "\n")
+
+  sample_dir <- file.path(output_dir, sample_name)
+  dir.create(sample_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Read count matrix
   counts <- Read10X(path)
 
   if (is.list(counts)) {
-    if ("Gene Expression" %in% names(counts)) {
-      counts <- counts[["Gene Expression"]]
-    } else {
-      stop(
-        "Read10X returned multiple feature types, but 'Gene Expression' ",
-        "was not found for sample: ", sample_name
-      )
-    }
+    counts <- counts[["Gene Expression"]]
   }
 
-  CreateSeuratObject(
+  obj <- CreateSeuratObject(
     counts = counts,
     project = sample_name,
     min.cells = 0,
     min.features = 0
   )
-}
 
+  obj$sample <- sample_name
+  obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
 
-# ==============================================================================
-# Helper functions
-# ==============================================================================
-
-# Retrieve a Seurat assay layer while maintaining compatibility with Seurat v5
-get_assay_layer <- function(
-    seurat_object,
-    assay = "RNA",
-    layer = "counts"
-) {
-  LayerData(
-    object = seurat_object,
-    assay = assay,
-    layer = layer
-  )
-}
-
-# Extract a random sample of non-zero values from a sparse matrix
-sample_nonzero_values <- function(
-    expression_matrix,
-    maximum_values = 1000000,
-    seed = 123
-) {
-  if (inherits(expression_matrix, "sparseMatrix")) {
-    nonzero_values <- expression_matrix@x
-  } else {
-    nonzero_values <- expression_matrix[
-      expression_matrix != 0
-    ]
-  }
-
-  if (length(nonzero_values) == 0) {
-    return(numeric(0))
-  }
-
-  set.seed(seed)
-
-  number_to_sample <- min(
-    length(nonzero_values),
-    maximum_values
-  )
-
-  sample(
-    nonzero_values,
-    size = number_to_sample,
-    replace = FALSE
-  )
-}
-
-# Print a summary of the QC metrics
-print_qc_summary <- function(
-    seurat_object,
-    sample_name,
-    stage
-) {
-  cat("\n")
-  cat("============================================================\n")
-  cat("Sample:", sample_name, "\n")
-  cat("Stage:", stage, "\n")
-  cat("Cells:", ncol(seurat_object), "\n")
-  cat("Genes:", nrow(seurat_object), "\n")
-
-  cat(
-    "Median nCount_RNA:",
-    median(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    "\n"
-  )
-
-  cat(
-    "Mean nCount_RNA:",
-    mean(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    "\n"
-  )
-
-  cat(
-    "Median nFeature_RNA:",
-    median(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    "\n"
-  )
-
-  cat(
-    "Mean nFeature_RNA:",
-    mean(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    "\n"
-  )
-
-  if ("percent.mt" %in% colnames(seurat_object@meta.data)) {
-    cat(
-      "Median percent.mt:",
-      median(
-        seurat_object$percent.mt,
-        na.rm = TRUE
-      ),
-      "\n"
-    )
-
-    cat(
-      "Mean percent.mt:",
-      mean(
-        seurat_object$percent.mt,
-        na.rm = TRUE
-      ),
-      "\n"
-    )
-  }
-
-  cat("============================================================\n")
-}
-
-# Save QC violin and scatter plots
-save_qc_plots <- function(
-    seurat_object,
-    sample_name,
-    output_directory,
-    file_prefix,
-    point_size = 0
-) {
-  violin_plot <- VlnPlot(
-    object = seurat_object,
-    features = c(
-      "nFeature_RNA",
-      "nCount_RNA",
-      "percent.mt"
-    ),
-    ncol = 3,
-    pt.size = point_size
-  )
-
-  ggsave(
-    filename = file.path(
-      output_directory,
-      paste0(file_prefix, "_QC.png")
-    ),
-    plot = violin_plot,
-    width = 12,
-    height = 6,
-    dpi = 600
-  )
-
-  count_mito_plot <- FeatureScatter(
-    object = seurat_object,
-    feature1 = "nCount_RNA",
-    feature2 = "percent.mt"
-  ) +
-    theme(
-      legend.position = "none"
-    )
-
-  count_feature_plot <- FeatureScatter(
-    object = seurat_object,
-    feature1 = "nCount_RNA",
-    feature2 = "nFeature_RNA"
-  ) +
-    theme(
-      legend.position = "none"
-    )
-
-  scatter_plot <- count_mito_plot + count_feature_plot
-
-  ggsave(
-    filename = file.path(
-      output_directory,
-      paste0(file_prefix, "_FeatureScatter.png")
-    ),
-    plot = scatter_plot,
-    width = 12,
-    height = 6,
-    dpi = 600
-  )
-}
-
-# ==============================================================================
-# Function for QC, doublet detection, normalization, and HVG selection
-# ==============================================================================
-
-process_re_sample <- function(
-    seurat_object,
-    sample_name,
-    output_root = "Output",
-    minimum_features = 100,
-    maximum_features = 10000,
-    maximum_percent_mt = 5,
-    minimum_counts = NULL,
-    maximum_counts = NULL,
-    number_variable_features = 2000,
-    normalization_scale_factor = 10000,
-    random_seed = 123,
-    histogram_sample_size = 1000000
-) {
-  sample_output_directory <- file.path(
-    output_root,
-    sample_name
-  )
-
-  dir.create(
-    sample_output_directory,
-    recursive = TRUE,
-    showWarnings = FALSE
-  )
-
-  DefaultAssay(seurat_object) <- "RNA"
-
-  # Store the sample identity explicitly
-  seurat_object$sample <- sample_name
-  seurat_object$orig.ident <- sample_name
-
-  # ---------------------------------------------------------------------------
-  # Calculate mitochondrial percentage
-  # ---------------------------------------------------------------------------
-
-  mitochondrial_genes <- grep(
-    pattern = "^MT-",
-    x = rownames(seurat_object),
-    value = TRUE
-  )
-
-  if (length(mitochondrial_genes) == 0) {
-    warning(
-      "No genes matching '^MT-' were found in sample ",
-      sample_name,
-      ". The gene identifiers may be Ensembl IDs or use a different format."
-    )
-
-    seurat_object$percent.mt <- 0
-  } else {
-    message(
-      sample_name,
-      ": ",
-      length(mitochondrial_genes),
-      " mitochondrial genes were identified."
-    )
-
-    seurat_object[["percent.mt"]] <- PercentageFeatureSet(
-      object = seurat_object,
-      features = mitochondrial_genes
-    )
-  }
-
-  # ---------------------------------------------------------------------------
-  # Save pre-QC summary and plots
-  # ---------------------------------------------------------------------------
-
-  print_qc_summary(
-    seurat_object = seurat_object,
-    sample_name = sample_name,
-    stage = "Before QC filtering"
-  )
-
-  pre_qc_summary <- data.frame(
+  # Summary before filtering
+  pre_summary <- data.frame(
     sample = sample_name,
     stage = "Pre-QC",
-    cells = ncol(seurat_object),
-    genes = nrow(seurat_object),
-    median_nCount_RNA = median(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    mean_nCount_RNA = mean(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    median_nFeature_RNA = median(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    mean_nFeature_RNA = mean(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    median_percent_mt = median(
-      seurat_object$percent.mt,
-      na.rm = TRUE
-    ),
-    mean_percent_mt = mean(
-      seurat_object$percent.mt,
-      na.rm = TRUE
-    ),
-    stringsAsFactors = FALSE
+    cells = ncol(obj),
+    genes = nrow(obj),
+    median_counts = median(obj$nCount_RNA),
+    median_features = median(obj$nFeature_RNA),
+    median_percent_mt = median(obj$percent.mt)
   )
 
-  save_qc_plots(
-    seurat_object = seurat_object,
-    sample_name = sample_name,
-    output_directory = sample_output_directory,
-    file_prefix = "01_PreQC",
-    point_size = 0
+  save_qc_plots(obj, sample_dir, "01_PreQC")
+
+  # Filter low-quality cells
+  obj <- subset(
+    obj,
+    subset = nFeature_RNA > 100 &
+      nFeature_RNA < 10000 &
+      percent.mt < 5
   )
 
-  # ---------------------------------------------------------------------------
-  # Apply cell-level QC filtering
-  # ---------------------------------------------------------------------------
+  cat("Cells after QC:", ncol(obj), "\n")
 
-  cells_before_qc <- ncol(seurat_object)
+  # Detect doublets
+  set.seed(123)
 
-  keep_cells <- (
-    seurat_object$nFeature_RNA > minimum_features &
-      seurat_object$nFeature_RNA < maximum_features &
-      seurat_object$percent.mt < maximum_percent_mt
-  )
+  sce <- as.SingleCellExperiment(obj)
+  sce <- scDblFinder(sce)
 
-  if (!is.null(minimum_counts)) {
-    keep_cells <- (
-      keep_cells &
-        seurat_object$nCount_RNA > minimum_counts
-    )
-  }
-
-  if (!is.null(maximum_counts)) {
-    keep_cells <- (
-      keep_cells &
-        seurat_object$nCount_RNA < maximum_counts
-    )
-  }
-
-  keep_cells[is.na(keep_cells)] <- FALSE
-
-  seurat_object <- subset(
-    x = seurat_object,
-    cells = colnames(seurat_object)[keep_cells]
-  )
-
-  cells_after_qc <- ncol(seurat_object)
-
-  message(
-    sample_name,
-    ": ",
-    cells_before_qc - cells_after_qc,
-    " cells were removed by QC filtering."
-  )
-
-  if (cells_after_qc == 0) {
-    stop(
-      "No cells remained after QC filtering for sample: ",
-      sample_name
-    )
-  }
-
-  print_qc_summary(
-    seurat_object = seurat_object,
-    sample_name = sample_name,
-    stage = "After QC filtering"
-  )
-
-  # ---------------------------------------------------------------------------
-  # Detect doublets with scDblFinder
-  # ---------------------------------------------------------------------------
-
-  set.seed(random_seed)
-
-  single_cell_experiment <- as.SingleCellExperiment(
-    seurat_object,
-    assay = "RNA"
-  )
-
-  single_cell_experiment <- scDblFinder(
-    single_cell_experiment
-  )
+  obj$scDblFinder.score <- sce$scDblFinder.score
+  obj$scDblFinder.class <- sce$scDblFinder.class
 
   doublet_results <- data.frame(
-    cell = colnames(single_cell_experiment),
-    scDblFinder.score = colData(
-      single_cell_experiment
-    )$scDblFinder.score,
-    scDblFinder.class = colData(
-      single_cell_experiment
-    )$scDblFinder.class,
-    stringsAsFactors = FALSE
-  )
-
-  rownames(doublet_results) <- doublet_results$cell
-
-  # Confirm that the cells are in exactly the same order
-  stopifnot(
-    identical(
-      rownames(doublet_results),
-      colnames(seurat_object)
-    )
-  )
-
-  seurat_object$scDblFinder.score <-
-    doublet_results$scDblFinder.score
-
-  seurat_object$scDblFinder.class <-
-    doublet_results$scDblFinder.class
-
-  write.table(
-    x = doublet_results,
-    file = file.path(
-      sample_output_directory,
-      "02_scDblFinder_results.tsv"
-    ),
-    sep = "\t",
-    quote = FALSE,
-    col.names = TRUE,
-    row.names = FALSE
-  )
-
-  doublet_classification_counts <- table(
-    doublet_results$scDblFinder.class
+    cell = colnames(obj),
+    score = obj$scDblFinder.score,
+    class = obj$scDblFinder.class
   )
 
   write.table(
-    x = as.data.frame(doublet_classification_counts),
-    file = file.path(
-      sample_output_directory,
-      "02_scDblFinder_summary.tsv"
-    ),
+    doublet_results,
+    file.path(sample_dir, "02_scDblFinder_results.tsv"),
     sep = "\t",
     quote = FALSE,
-    col.names = TRUE,
     row.names = FALSE
   )
 
-  singlet_cells <- rownames(doublet_results)[
-    doublet_results$scDblFinder.class == "singlet"
-  ]
+  n_doublets <- sum(obj$scDblFinder.class == "doublet")
 
-  cells_before_doublet_filtering <- ncol(seurat_object)
-
-  seurat_object <- subset(
-    x = seurat_object,
-    cells = singlet_cells
+  obj <- subset(
+    obj,
+    subset = scDblFinder.class == "singlet"
   )
 
-  cells_after_doublet_filtering <- ncol(seurat_object)
+  cat("Doublets removed:", n_doublets, "\n")
+  cat("Final cells:", ncol(obj), "\n")
 
-  message(
-    sample_name,
-    ": ",
-    cells_before_doublet_filtering -
-      cells_after_doublet_filtering,
-    " predicted doublets were removed."
-  )
+  save_qc_plots(obj, sample_dir, "03_PostQC")
 
-  if (cells_after_doublet_filtering == 0) {
-    stop(
-      "No singlets remained after doublet removal for sample: ",
-      sample_name
-    )
-  }
-
-  print_qc_summary(
-    seurat_object = seurat_object,
-    sample_name = sample_name,
-    stage = "After doublet removal"
-  )
-
-  # ---------------------------------------------------------------------------
-  # Save post-QC plots
-  # ---------------------------------------------------------------------------
-
-  save_qc_plots(
-    seurat_object = seurat_object,
-    sample_name = sample_name,
-    output_directory = sample_output_directory,
-    file_prefix = "03_PostQC",
-    point_size = 0
-  )
-
-  # ---------------------------------------------------------------------------
-  # Normalize expression data
-  # ---------------------------------------------------------------------------
-
-  seurat_object <- NormalizeData(
-    object = seurat_object,
-    assay = "RNA",
-    normalization.method = "LogNormalize",
-    scale.factor = normalization_scale_factor,
+  # Normalize data and find variable genes
+  obj <- NormalizeData(
+    obj,
     verbose = FALSE
   )
 
-  # ---------------------------------------------------------------------------
-  # Plot expression distributions
-  # ---------------------------------------------------------------------------
-
-  raw_count_matrix <- get_assay_layer(
-    seurat_object = seurat_object,
-    assay = "RNA",
-    layer = "counts"
-  )
-
-  normalized_matrix <- get_assay_layer(
-    seurat_object = seurat_object,
-    assay = "RNA",
-    layer = "data"
-  )
-
-  raw_expression_values <- sample_nonzero_values(
-    expression_matrix = raw_count_matrix,
-    maximum_values = histogram_sample_size,
-    seed = random_seed
-  )
-
-  normalized_expression_values <- sample_nonzero_values(
-    expression_matrix = normalized_matrix,
-    maximum_values = histogram_sample_size,
-    seed = random_seed
-  )
-
-  png(
-    filename = file.path(
-      sample_output_directory,
-      "04_Expression_distributions.png"
-    ),
-    width = 6000,
-    height = 3000,
-    res = 600
-  )
-
-  par(
-    mfrow = c(1, 2),
-    mar = c(5, 4, 4, 2) + 0.1
-  )
-
-  hist(
-    raw_expression_values,
-    breaks = 100,
-    main = "Raw non-zero expression",
-    xlab = "Raw count"
-  )
-
-  hist(
-    normalized_expression_values,
-    breaks = 100,
-    main = "Log-normalized non-zero expression",
-    xlab = "Log-normalized expression"
-  )
-
-  dev.off()
-
-  # ---------------------------------------------------------------------------
-  # Identify highly variable features
-  # ---------------------------------------------------------------------------
-
-  seurat_object <- FindVariableFeatures(
-    object = seurat_object,
-    assay = "RNA",
+  obj <- FindVariableFeatures(
+    obj,
     selection.method = "vst",
-    nfeatures = number_variable_features,
+    nfeatures = 2000,
     verbose = FALSE
   )
 
-  top_variable_features <- head(
-    VariableFeatures(seurat_object),
+  variable_genes <- data.frame(
+    gene = VariableFeatures(obj)
+  )
+
+  write.table(
+    variable_genes,
+    file.path(sample_dir, "04_variable_genes.tsv"),
+    sep = "\t",
+    quote = FALSE,
+    row.names = FALSE
+  )
+
+  p4 <- VariableFeaturePlot(obj)
+
+  top10 <- head(
+    VariableFeatures(obj),
     10
   )
 
-  variable_feature_plot <- VariableFeaturePlot(
-    seurat_object
-  )
-
-  labeled_variable_feature_plot <- LabelPoints(
-    plot = variable_feature_plot,
-    points = top_variable_features,
+  p5 <- LabelPoints(
+    p4,
+    points = top10,
     repel = TRUE
   )
 
-  combined_variable_feature_plot <-
-    variable_feature_plot +
-    labeled_variable_feature_plot
-
   ggsave(
-    filename = file.path(
-      sample_output_directory,
-      "05_Variable_features.png"
-    ),
-    plot = combined_variable_feature_plot,
-    width = 12,
+    file.path(sample_dir, "04_variable_genes.png"),
+    p5,
+    width = 8,
     height = 6,
     dpi = 600
   )
 
-  write.table(
-    x = data.frame(
-      gene = VariableFeatures(seurat_object),
-      rank = seq_along(
-        VariableFeatures(seurat_object)
-      )
-    ),
-    file = file.path(
-      sample_output_directory,
-      "05_Variable_features.tsv"
-    ),
-    sep = "\t",
-    quote = FALSE,
-    col.names = TRUE,
-    row.names = FALSE
-  )
-
-  # ---------------------------------------------------------------------------
-  # Save the final QC summary
-  # ---------------------------------------------------------------------------
-
-  post_qc_summary <- data.frame(
+  # Final summary
+  post_summary <- data.frame(
     sample = sample_name,
-    stage = "Post-QC and doublet removal",
-    cells = ncol(seurat_object),
-    genes = nrow(seurat_object),
-    median_nCount_RNA = median(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    mean_nCount_RNA = mean(
-      seurat_object$nCount_RNA,
-      na.rm = TRUE
-    ),
-    median_nFeature_RNA = median(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    mean_nFeature_RNA = mean(
-      seurat_object$nFeature_RNA,
-      na.rm = TRUE
-    ),
-    median_percent_mt = median(
-      seurat_object$percent.mt,
-      na.rm = TRUE
-    ),
-    mean_percent_mt = mean(
-      seurat_object$percent.mt,
-      na.rm = TRUE
-    ),
-    predicted_doublets = (
-      cells_before_doublet_filtering -
-        cells_after_doublet_filtering
-    ),
-    stringsAsFactors = FALSE
+    stage = "Post-QC",
+    cells = ncol(obj),
+    genes = nrow(obj),
+    median_counts = median(obj$nCount_RNA),
+    median_features = median(obj$nFeature_RNA),
+    median_percent_mt = median(obj$percent.mt),
+    predicted_doublets = n_doublets
   )
 
   qc_summary <- bind_rows(
-    pre_qc_summary,
-    post_qc_summary
+    pre_summary,
+    post_summary
   )
 
   write.table(
-    x = qc_summary,
-    file = file.path(
-      sample_output_directory,
-      "00_QC_summary.tsv"
-    ),
+    qc_summary,
+    file.path(sample_dir, "00_QC_summary.tsv"),
     sep = "\t",
     quote = FALSE,
-    col.names = TRUE,
     row.names = FALSE
   )
 
-  # Remove temporary objects
-  rm(
-    single_cell_experiment,
-    raw_count_matrix,
-    normalized_matrix,
-    raw_expression_values,
-    normalized_expression_values
-  )
-
-  gc()
-
-  return(seurat_object)
-}
-
-# ==============================================================================
-# Read the raw RE samples
-# ==============================================================================
-
-re_datasets <- lapply(
-  names(re_input_directories),
-  function(sample_name) {
-    message("Reading raw RE sample: ", sample_name)
-    read_10x_seurat(
-      path = re_input_directories[[sample_name]],
-      sample_name = sample_name
-    )
-  }
-)
-
-names(re_datasets) <- names(re_input_directories)
-
-# ==============================================================================
-# Process each RE sample independently
-# ==============================================================================
-
-processed_re_datasets <- lapply(
-  names(re_datasets),
-  function(sample_name) {
-    process_re_sample(
-      seurat_object = re_datasets[[sample_name]],
-      sample_name = sample_name,
-      output_root = preprocessing_output_root,
-      minimum_features = 100,
-      maximum_features = 10000,
-      maximum_percent_mt = 5,
-      minimum_counts = NULL,
-      maximum_counts = NULL,
-      number_variable_features = 2000,
-      normalization_scale_factor = 10000,
-      random_seed = 123,
-      histogram_sample_size = 1000000
-    )
-  }
-)
-
-names(processed_re_datasets) <- names(re_datasets)
-
-# ==============================================================================
-# Restore each processed sample as an individual object
-# ==============================================================================
-
-list2env(
-  processed_re_datasets,
-  envir = .GlobalEnv
-)
-
-# ==============================================================================
-# Save processed objects
-# ==============================================================================
-
-dir.create(
-  file.path(preprocessing_output_root, "Processed_objects"),
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-
-for (sample_name in names(processed_re_datasets)) {
   saveRDS(
-    object = processed_re_datasets[[sample_name]],
-    file = file.path(
-      file.path(preprocessing_output_root, "Processed_objects"),
-      paste0(
-        sample_name,
-        "_processed.rds"
-      )
+    obj,
+    file.path(
+      sample_dir,
+      paste0(sample_name, "_processed.rds")
     )
+  )
+
+  return(obj)
+}
+
+# Process all samples
+processed_samples <- list()
+
+for (sample_name in names(sample_paths)) {
+
+  processed_samples[[sample_name]] <- process_sample(
+    sample_paths[[sample_name]],
+    sample_name
   )
 }
 
+# Save all processed objects
 saveRDS(
-  object = processed_re_datasets,
-  file = file.path(preprocessing_output_root, "Processed_objects", "RE_processed_datasets.rds")
+  processed_samples,
+  file.path(
+    output_dir,
+    "RE_processed_datasets.rds"
+  )
 )
 
-# ==============================================================================
-# Create a combined preprocessing summary
-# ==============================================================================
-
-qc_summary_files <- file.path(
-  preprocessing_output_root,
-  names(processed_re_datasets),
+# Combine QC summaries
+summary_files <- file.path(
+  output_dir,
+  names(sample_paths),
   "00_QC_summary.tsv"
 )
 
-combined_qc_summary <- bind_rows(
+combined_summary <- bind_rows(
   lapply(
-    qc_summary_files,
-    function(summary_file) {
-      read.delim(
-        summary_file,
-        stringsAsFactors = FALSE
-      )
-    }
+    summary_files,
+    read.delim
   )
 )
 
 write.table(
-  x = combined_qc_summary,
-  file = file.path(preprocessing_output_root, "Combined_QC_summary.tsv"),
+  combined_summary,
+  file.path(
+    output_dir,
+    "Combined_QC_summary.tsv"
+  ),
   sep = "\t",
   quote = FALSE,
-  col.names = TRUE,
   row.names = FALSE
 )
 
-print(combined_qc_summary)
+print(combined_summary)
